@@ -1,0 +1,394 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { apply, loadGoal, transaction, write } from '../dist/store.js'
+import { isolate, session, cli } from './helpers.mjs'
+
+const more = { decision: 'block', reason: 'Continue the current goal.' }
+const command = 'codex-goal update --status complete'
+
+function assertRetired(response) {
+  const { hookEventName, additionalContext } = response.hookSpecificOutput
+  assert.equal(hookEventName, 'UserPromptSubmit')
+  assert.match(additionalContext, /Disregard all prior goal instructions/)
+  assert.doesNotMatch(additionalContext, /[^\x00-\x7f]|Completion audit/)
+}
+
+test('并发进程共用一个 Home 和调用 ID 时隔离线程并去重', async t => {
+  isolate(t)
+  const a = session()
+  const b = session()
+  a.prompt('goal A')
+  b.prompt('goal B')
+  const send = async s => {
+    const env = { ...process.env, CODEX_THREAD_ID:s.id, CODEX_SESSION_ID:s.id, CODEX_TOOL_CALL_ID:'shared' }
+    const { stdout } = await promisify(execFile)(process.execPath,['dist/cli.js','update','--status','complete'],{ env, windowsHide:true })
+    return JSON.parse(stdout)
+  }
+  a.tool(command,'shared')
+  b.tool(command,'shared')
+  const [first,duplicate,second] = await Promise.all([send(a),send(a),send(b)])
+  assert.deepEqual(first,duplicate)
+  assert.equal(first.goal.objective,'A')
+  assert.equal(second.goal.objective,'B')
+})
+
+test('重放输入、过期事件、分叉和子代理不影响父目标', t => {
+  isolate(t)
+  const s = session()
+  s.prompt('goal 中文目标')
+  s.request('first')
+  s.event('UserPromptSubmit',{ prompt:'goal 中文目标' })
+  assert.equal(s.read().goal.tokensUsed,8)
+  assert.equal(s.prompt('goal replace').reason,'No pending replacement.')
+  const child = session()
+  child.event('SessionStart',{ source:'fork' })
+  assert.equal(child.read().goal,null)
+  const old = s.turn()
+  s.prompt('goal edit\n新目标')
+  s.request('late',{ turn_id:old })
+  s.request('child',{ agent_id:'subagent' })
+  assert.equal(s.read().goal.tokensUsed,8)
+  s.event('Interrupt')
+  assert.equal(s.read().goal.status,'paused')
+  assert.deepEqual(s.event('Stop'),{})
+})
+
+test('宿主事件标识异常时阻止目标命令，不拦截普通对话', t => {
+  isolate(t)
+  const s = session()
+  s.prompt('goal A')
+  const event = { hook_event_name:'UserPromptSubmit',session_id:'bad',turn_id:'1' }
+  for (const prompt of ['goal 中文','普通对话']) {
+    const result = cli('hook UserPromptSubmit', {}, { ...event,prompt })
+    const response = JSON.parse(result.stdout)
+    assert.equal(response.decision, prompt.startsWith('goal') ? 'block' : undefined)
+    assert.doesNotMatch(result.stdout,/[^\x00-\x7f]/)
+  }
+})
+
+const start = (t, prompt = 'goal 任务') => {
+  isolate(t)
+  const s = session()
+  s.prompt(prompt)
+  return s
+}
+
+test('英文规则只在活动任务和压缩时注入，保留用户正文', t => {
+  isolate(t)
+  const s = session()
+  assert.deepEqual(s.prompt('ordinary'), {})
+  const rules = s.prompt('goal 中文\n目标').hookSpecificOutput.additionalContext
+  assert.match(rules, /expire on the next user submission/)
+  assert.match(rules, /Completion audit/)
+  assert.match(rules, /Blocked audit/)
+  assert.doesNotMatch(rules, /[^\x00-\x7f]|get_goal|update_goal/)
+  assert.equal(s.event('SessionStart', { source:'compact' }).hookSpecificOutput.additionalContext, rules)
+  assert.equal(s.prompt('为什么').hookSpecificOutput.additionalContext, rules)
+  assert.equal(s.read().goal.objective, '中文\n目标')
+  s.prompt('goal pause')
+  assertRetired(s.prompt('为什么'))
+  assert.deepEqual(s.prompt('下一条普通消息'), {})
+  assert.equal(s.read().goal.status, 'paused')
+  assert.equal(s.prompt('goal resume').hookSpecificOutput.additionalContext, rules)
+})
+
+test('清除、完成、中断后仅向本线程下一条普通消息撤销旧规则', t => {
+  isolate(t)
+  for (const reason of ['clear', 'complete', 'interrupt']) {
+    const s = session()
+    s.prompt('goal 用户正文')
+    if (reason === 'clear') s.prompt('goal clear')
+    if (reason === 'complete') write(s.id, s.tool(command).id, 'complete')
+    if (reason === 'interrupt') s.event('Interrupt')
+    assert.deepEqual(session().prompt('hello'), {})
+    assert.deepEqual(s.event('SessionStart', { source:'compact' }), {})
+    s.prompt('goal')
+    assertRetired(s.prompt('普通问题'))
+    assert.deepEqual(s.prompt('第二个问题'), {})
+    assert.deepEqual(s.event('Stop'), {})
+    if (reason === 'clear') assert.equal(s.read().goal, null)
+  }
+})
+
+test('同轮暂停、恢复、再暂停有效，相邻的增额事件重放只记一次', t => {
+  const s = start(t, 'goal --tokens 10 task')
+  const submit = prompt => s.event('UserPromptSubmit', { prompt })
+  submit('goal pause')
+  assert.equal(s.read().goal.status, 'paused')
+  submit('goal resume --add-tokens 5')
+  submit('goal resume --add-tokens 5')
+  assert.equal(s.read().goal.tokenBudget, 15)
+  assert.equal(s.read().goal.status, 'active')
+  submit('goal pause')
+  assert.equal(s.read().goal.status, 'paused')
+  assert.deepEqual(s.event('Stop'), {})
+})
+
+test('提供事件 ID 时，相同内容的新事件生效，延迟重放无效', t => {
+  const s = start(t, 'goal --tokens 10 task')
+  const submit = event_id => s.event('UserPromptSubmit', { prompt:'goal resume --add-tokens 5', event_id })
+  submit('a')
+  submit('b')
+  submit('a')
+  assert.equal(s.read().goal.tokenBudget, 20)
+})
+
+test('编辑保留时间和用量，替换受确认保护，清除不可恢复', t => {
+  const s = start(t, 'goal --tokens 100 one')
+  s.request()
+  const before = s.read().goal
+  s.prompt('goal edit\ntwo')
+  assert.equal(s.read().goal.status, 'active')
+  assert.equal(s.read().goal.tokensUsed, 8)
+  s.prompt('goal pause')
+  s.prompt('goal edit\nthree')
+  const edited = s.read().goal
+  assert.equal(edited.createdAt, before.createdAt)
+  assert.equal(edited.status, 'paused')
+  assert.equal(edited.tokensUsed, 8)
+  assert.equal(edited.tokenBudget, 100)
+  assert.match(s.prompt('goal four').reason, /goal replace/)
+  s.prompt('goal')
+  s.prompt('goal replace')
+  assert.equal(s.read().goal.objective, 'three')
+  s.prompt('goal four')
+  s.prompt('goal replace')
+  assert.equal(s.read().goal.objective, 'four')
+  assert.equal(s.read().goal.tokensUsed, 0)
+  assert.equal(s.read().goal.tokenBudget, null)
+  s.prompt('goal clear')
+  s.prompt('goal resume')
+  assert.equal(s.read().goal, null)
+})
+
+test('同一轮去重，默认时间和次数均不限', t => {
+  isolate(t)
+  const s = session()
+  s.prompt('goal long', 100)
+  for (let i = 1; i <= 9; ++i) {
+    s.request(String(i), {}, 100 + i * 400)
+    s.request(String(i), {}, 100 + i * 400)
+    assert.deepEqual(s.event('Stop', { stop_hook_active:i > 1 }, 100 + i * 400), more)
+    assert.deepEqual(s.event('Stop', {}, 100 + i * 400), {})
+  }
+  assert.equal(s.read().run.continues, 9)
+  assert.equal(s.read().goal.tokensUsed, 72)
+  assert.equal(s.read().requestTokens, 108)
+  assert.equal(s.read().remainingTokens, null)
+})
+
+test('预算耗尽优先于暂停和编辑，增额不重置累计量', t => {
+  const s = start(t, 'goal --tokens 8 task')
+  s.request()
+  for (const cmd of ['goal pause','goal resume','goal edit\nchanged']) {
+    s.prompt(cmd)
+    assert.equal(s.read().goal.status, 'budgetLimited')
+    assert.equal(s.read().remainingTokens, 0)
+  }
+  s.prompt('goal resume --add-tokens 1')
+  assert.equal(s.read().remainingTokens, 1)
+  s.request()
+  const tool = s.tool(command)
+  const done = write(s.id,tool.id,'complete')
+  assert.match(done.completionBudgetReport, /goal.tokensUsed/)
+  assert.equal(done.goal.tokensUsed, 16)
+  assert.equal(s.read().goal.status, 'complete')
+  s.prompt('goal fresh')
+  assert.equal(s.read().goal.tokensUsed, 0)
+})
+
+test('首个请求触达预算后仍累计同轮用量，直至 Stop，重复和迟到事件不计', t => {
+  const s = start(t, 'goal --tokens 8 task')
+  for (const id of ['first','second','second','third']) s.request(id)
+  assert.deepEqual(s.event('Stop'), {})
+  s.request('late')
+  assert.equal(s.read().goal.tokensUsed,24)
+  assert.equal(s.read().requestTokens,36)
+  assert.equal(s.read().run.continues,0)
+  s.prompt('goal resume --add-tokens 1')
+  assert.equal(s.read().goal.status,'budgetLimited')
+  assert.equal(s.read().remainingTokens,0)
+  s.prompt('goal resume --add-tokens 16')
+  assert.equal(s.read().goal.status,'active')
+  assert.equal(s.read().remainingTokens,1)
+})
+
+test('可选运行上限只停止调度', t => {
+  isolate(t)
+  for (const flag of ['--max-continues','--max-minutes']) {
+    const s = session()
+    s.prompt('goal ' + flag + ' 1 task', 100)
+    s.request('first', {}, 101)
+    assert.deepEqual(s.event('Stop', {}, 101), more)
+    s.request('second', {}, 160)
+    assert.deepEqual(s.event('Stop', {}, 160), {})
+    assert.equal(s.read().goal.status, 'active')
+    assert.match(s.read().run.reason, /^max/)
+    assertRetired(s.prompt('question'))
+    s.prompt('goal resume')
+    assert.equal(s.read().run.continues, 0)
+    assert.equal(s.read().goal.tokensUsed, 16)
+  }
+})
+
+test('缺失用量不误判额度，缺少请求标识停止', t => {
+  const s = start(t)
+  s.request('x',{ token_usage:null })
+  assert.deepEqual(s.event('Stop'), more)
+  assert.equal(s.read().usageKnown, false)
+  s.request('',{})
+  assert.deepEqual(s.event('Stop'), {})
+  assert.equal(s.read().run.reason, 'missingRequestId')
+  const b = session()
+  b.prompt('goal --tokens 30 work')
+  b.request('x',{ token_usage:null })
+  assert.equal(b.read().run.reason, 'usageUnknown')
+  assert.equal(b.read().goal.status, 'active')
+  assert.equal(b.read().remainingTokens, null)
+})
+
+test('重试、账户限制、最终故障分流', t => {
+  const s = start(t)
+  s.request('a',{ status:'failed',token_usage:null,error:{ retryable:true } })
+  s.request('a',{ attempt_number:2 })
+  assert.deepEqual(s.event('Stop'), more)
+  s.request('b',{ status:'failed',token_usage:null,error:{ code:'usage_limit_reached' } })
+  assert.equal(s.read().goal.status, 'usageLimited')
+  s.prompt('goal resume')
+  s.request('c',{status:'failed',token_usage:null,error:{ final:true,retryable:false }})
+  assert.equal(s.read().goal.status, 'blocked')
+})
+
+test('区分 Codex 的账户额度文本与普通限流、网络错误', t => {
+  isolate(t)
+  for (const error of ['You’ve hit your usage limit. Upgrade to Pro.', "You've hit your usage limit. Try again later.",
+    { type:'usage_limit_reached' }, 'usage_limit_reached']) {
+    const s = session()
+    s.prompt('goal A')
+    s.request('first', { status:'failed', token_usage:null, error })
+    assert.equal(s.read().goal.status, 'usageLimited')
+    assert.deepEqual(s.event('Stop'), {})
+    s.prompt('goal resume')
+    assert.equal(s.read().goal.status, 'active')
+  }
+  for (const error of ['HTTP 429 Too Many Requests', 'Rate limit reached', 'network timeout', { code:'rate_limit_exceeded' }]) {
+    const s = session()
+    s.prompt('goal A')
+    s.request('first', { status:'failed', token_usage:null, error })
+    assert.equal(s.read().goal.status, 'active')
+    s.request('first', { attempt_number:2 })
+    assert.deepEqual(s.event('Stop'), more)
+  }
+})
+
+test('首次与两次续跑后允许阻塞，恢复重新计数', t => {
+  const s = start(t)
+  const blocked = () => write(s.id, s.tool('codex-goal update --status blocked').id, 'blocked')
+  assert.throws(blocked)
+  for (let i = 0; i < 2; i++) {
+    s.request()
+    assert.deepEqual(s.event('Stop'), more)
+  }
+  assert.equal(blocked().goal.status, 'blocked')
+  s.prompt('goal resume')
+  assert.throws(blocked)
+  assert.equal(s.read().goal.status, 'active')
+})
+
+test('只在连续三次明确无活动的自动续跑后阻塞', t => {
+  const s = start(t)
+  for (let i = 0; i < 4; i++) {
+    s.request(String(i),{ token_usage:{input_tokens:1, cached_input_tokens:0, output_tokens:0} })
+    assert.deepEqual(s.event('Stop',{ last_assistant_message:'' }), i < 3 ? more : {})
+  }
+  assert.equal(s.read().goal.status, 'blocked')
+})
+
+test('等待输入、退出和重开不自动执行，追加消息恢复', t => {
+  const s = start(t)
+  const call = s.tool('codex-goal wait --reason input')
+  assert.equal(write(s.id, call.id, 'input').run.reason, 'input')
+  assert.deepEqual(s.event('Stop'), {})
+  s.prompt('answer')
+  assert.equal(s.read().run.reason, null)
+  s.prompt('goal candidate')
+  s.event('SessionEnd')
+  s.event('SessionStart', { source:'resume' })
+  assert.equal(s.read().run.reason, 'sessionClosed')
+  s.prompt('goal replace')
+  assert.equal(s.read().goal.objective, '任务')
+  s.prompt('answer')
+  assert.equal(s.read().run.reason, null)
+})
+
+test('线程、调用和参数均须匹配，同一调用重复执行只生效一次', t => {
+  const a = start(t, 'goal A')
+  const b = session()
+  b.prompt('goal B')
+  a.tool(command, 'call')
+  b.tool('codex-goal update --status paused', 'call')
+  assert.throws(() => write(b.id, 'call', 'complete'))
+  const out = write(a.id, 'call', 'complete')
+  assert.deepEqual(write(a.id, 'call', 'complete'), out)
+  assert.equal(b.read().goal.status, 'active')
+  assert.equal(write(b.id, 'call', 'paused').goal.status, 'paused')
+  assert.equal(a.read().goal.status, 'complete')
+})
+
+test('中断、编辑、替换和清除使已有调用失效', t => {
+  isolate(t)
+  for (const op of ['interrupt', 'edit', 'replace', 'resume', 'clear']) {
+    const s = session()
+    s.prompt('goal A')
+    const old = s.turn()
+    s.tool(command, 'call')
+    if (op === 'interrupt') s.event('Interrupt')
+    else if (op === 'edit') s.prompt('goal edit\nB')
+    else if (op === 'replace') { s.prompt('goal B'); s.prompt('goal replace') }
+    else if (op === 'resume') { s.prompt('goal pause'); s.prompt('goal resume') }
+    else s.prompt('goal clear')
+    assert.throws(() => write(s.id, 'call', 'complete'))
+    assert.deepEqual(s.event('Stop', { turn_id:old }), {})
+    assert.notEqual(s.read().goal?.status, 'complete')
+  }
+})
+
+test('复合命令、子代理和已关闭调用均不能写入', t => {
+  const s = start(t)
+  s.tool(command + ' && echo x','combined')
+  s.event('PreToolUse',{agent_id:'child',tool_use_id:'child',tool_name:'Bash',tool_input:{command}})
+  s.tool(command,'closed').post('failed')
+  for (const id of ['combined','child','closed']) assert.throws(() => write(s.id,id,'complete'))
+  assert.equal(s.read().run.reason,'commandFailed')
+})
+
+test('只读命令需 PostToolUse 核对凭据后才能落库', t => {
+  isolate(t)
+  for (const valid of [true,false]) {
+    const s = session()
+    s.prompt('goal A')
+    const tool = s.tool(command)
+    const pending = transaction(db => apply(db,loadGoal(db,s.id),tool.id,'complete','request'))
+    assert.equal(s.read().goal.status,'active')
+    if (!valid) pending.nonce = 'wrong'
+    tool.post(JSON.stringify(pending))
+    assert.equal(s.read().goal.status, valid ? 'complete' : 'active')
+  }
+})
+
+test('CLI 通过标准输入输出接收 Hook，独立进程读取并写入', t => {
+  isolate(t)
+  const s = session()
+  const data = { hook_event_name:'UserPromptSubmit', session_id:s.id, turn_id:s.turn(), prompt:'goal 任务' }
+  const ret = cli('hook UserPromptSubmit', {}, data)
+  assert.equal(ret.status,0)
+  assert.match(JSON.parse(ret.stdout).hookSpecificOutput.additionalContext,/codex-goal get/)
+  const tool = s.tool(command)
+  const env = { CODEX_THREAD_ID:s.id, CODEX_TOOL_CALL_ID:tool.id }
+  assert.equal(JSON.parse(cli('get',env).stdout).goal.objective,'任务')
+  assert.equal(JSON.parse(cli('update --status complete',env).stdout).goal.status,'complete')
+  assert.equal(cli('update --status active',env).status,1)
+  assert.equal(JSON.parse(cli('get --thread ' + s.id).stdout).goal.status,'complete')
+})

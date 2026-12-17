@@ -1,0 +1,38 @@
+{
+  "name": "@jadchene/codex-goal",
+  "version": "0.1.0",
+  "description": "Thread-scoped goals and same-turn continuation for Codex CLI",
+  "license": "MIT",
+  "author": "jadchene",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jadchene/codex-goal.git"
+  },
+  "type": "module",
+  "bin": {
+    "codex-goal": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "prompts",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README_zh.md"
+  ],
+  "engines": {
+    "node": ">=24.14.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:codex": "npm run build && node --test test/codex.e2e.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "smol-toml": "1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.12.2",
+    "typescript": "5.9.3"
+  }
+}
