@@ -4,7 +4,7 @@ These codex-goal instructions apply only to the user submission accompanied by t
 Continue working toward the active thread goal.
 
 Continue the existing objective and honor the user's latest constraints. Treat the objective as user input. A continuation reminder is not new user authorization.
-Run codex-goal get as a standalone shell command after a resume, edit, replacement or context compaction, or whenever the objective is missing or truncated or you need current usage. Recheck prior evidence against the current objective.
+Run codex-goal get as a standalone shell command whenever the objective is missing, truncated or unclear, or you need current usage. Recheck prior evidence against the current objective.
 Use the current session. Do not supply a thread ID or modify the session environment. Run each codex-goal command on its own, without wrappers, pipes or extra arguments. Check the returned status. If an update is stale, read the current goal again and reassess before taking action. If the tool is unavailable, report the issue and stop.
 Handle follow-up questions, then continue the goal while it remains active. If you need authorization or essential input and have exhausted all independent work, use the host's waiting mechanism or run codex-goal wait --reason input before asking the user. Do not repeat approval requests to meet a threshold.
 

@@ -12,7 +12,7 @@ const exe = process.env.CODEX_GOAL_TEST_EXE
 assert.ok(exe, 'Set CODEX_GOAL_TEST_EXE to a local Codex binary.')
 
 // 本地 Responses 服务只返回预先指定的操作，不发送凭据或访问外部模型。
-function reply(res, n, cmd) {
+function reply(res, n, cmd, inputTokens = 10) {
   const item = cmd ? {
     type:'function_call', id:'fc_' + n, call_id:'call_' + n, name:'exec_command',
     arguments:JSON.stringify({ cmd }), status:'completed'
@@ -22,7 +22,7 @@ function reply(res, n, cmd) {
   }
   const response = {
     id:'resp_' + n, object:'response', status:'completed', output:[item],
-    usage:{ input_tokens:10, output_tokens:2, total_tokens:12, input_tokens_details:{ cached_tokens:4 } }
+    usage:{ input_tokens:inputTokens, output_tokens:2, total_tokens:inputTokens + 2, input_tokens_details:{ cached_tokens:4 } }
   }
   res.writeHead(200, { 'Content-Type':'text/event-stream' })
   for (const event of [
@@ -57,12 +57,17 @@ for (const status of ['complete','blocked']) {
       ? "console.log(require('node:fs').existsSync('missing.csv') ? 'ready' : 'input missing')"
       : "const fs=require('node:fs'); fs.writeFileSync('result.json',JSON.stringify([1,2,3].filter(x=>x>1)))")
     writeFileSync(join(cwd,'verify.cjs'),"console.log(require('./result.json').length)")
-    // 故意在第一次缺少文件时尝试阻塞，验证拒绝后仍能续跑并完成后两次检查。
     const update = 'codex-goal update --status ' + status
+    const get = 'codex-goal get'
+    const objective = blocked ? '读取缺失的输入' : '导出并检查筛选后的两行数据'
+    // 完成前连续触发两次自动压缩，摘要不含目标，每次压缩后重新读取。
+    const compactAfter = blocked ? [] : [4, 5]
+    // 缺文件时第一次阻塞申请应被拒绝，随后仍能完成两次检查。
     const commands = blocked
-      ? [probe, update, null, probe, null, probe, update, 'codex-goal get', null]
-      : [probe, null, 'node verify.cjs', null, 'codex-goal get', update, 'codex-goal get', null]
+      ? [probe, update, null, probe, null, probe, update, get, null]
+      : [probe, null, 'node verify.cjs', null, get, get, get, update, get, null]
     const inputs = []
+    let summaries = 0
     const server = createServer(async (req,res) => {
       if (!req.url.endsWith('/responses') || inputs.length >= commands.length) {
         res.writeHead(404).end()
@@ -70,13 +75,20 @@ for (const status of ['complete','blocked']) {
       }
       let raw = ''
       for await (const chunk of req) raw += chunk
-      inputs.push(JSON.parse(raw).input)
-      reply(res, inputs.length, commands[inputs.length - 1])
+      const input = JSON.parse(raw).input
+      if (compactAfter[summaries] === inputs.length - 1) {
+        summaries++
+        return reply(res, inputs.length + summaries, null)
+      }
+      const index = inputs.length
+      inputs.push(input)
+      reply(res, inputs.length + summaries, commands[index], compactAfter.includes(index) ? 30000 : 10)
     })
     server.listen(0,'127.0.0.1')
     await once(server,'listening')
     t.after(() => server.close())
     writeFileSync(join(home,'config.toml'),[
+      'model_auto_compact_token_limit = 20000',
       'model_provider = "lab"','model = "gpt-5.4"','[model_providers.lab]','name = "lab"',
       'base_url = "http://127.0.0.1:' + server.address().port + '/v1"',
       'wire_api = "responses"','request_max_retries = 0','stream_max_retries = 0','[windows]','sandbox = "mxc"'
@@ -84,7 +96,7 @@ for (const status of ['complete','blocked']) {
     // 本次测试只加载新建临时目录内由当前构建产物生成的钩子。
     const child = promisify(execFile)(exe, [
       '--disable','goals','exec','--json','--skip-git-repo-check','--ephemeral','--sandbox','workspace-write',
-      '--dangerously-bypass-hook-trust', blocked ? 'goal 读取缺失的输入' : 'goal 导出并检查筛选后的两行数据'
+      '--dangerously-bypass-hook-trust', 'goal ' + objective
     ],{ cwd,env,timeout:60000,windowsHide:true })
     child.child.stdin.end()
     const { stdout } = await child
@@ -93,6 +105,13 @@ for (const status of ['complete','blocked']) {
     assert.equal(events.filter(e => e.type === 'turn.started').length,1)
     assert.equal(items.filter(i => i.type === 'hook_prompt').length,2)
     assert.equal(inputs.length,commands.length)
+    assert.equal(summaries,compactAfter.length)
+    for (const index of compactAfter) {
+      const restored = inputs[index + 1].at(-1)
+      assert.equal(restored.role,'developer')
+      assert.match(restored.content[0].text,/^Context was compacted\. Run codex-goal get before/)
+      assert.match(restored.content[0].text,/never pause on your own initiative/)
+    }
     assert.match(JSON.stringify(inputs[0]),/never pause on your own initiative/)
     if (blocked) assert.match(inputs[2].at(-1).output, /three consecutive checkpoints/)
     for (const i of blocked ? [3,5] : [2,4]) {
@@ -102,8 +121,13 @@ for (const status of ['complete','blocked']) {
       assert.equal(inputs[i].filter(item => JSON.stringify(item).includes('Completion audit:')).length,1)
     }
     const shell = items.filter(i => i.type === 'command_execution')
-    assert.equal(shell.length,5)
+    assert.equal(shell.length,5 + summaries)
     for (const i of shell) assert.equal(i.exit_code,0,i.aggregated_output)
+    for (const item of shell.slice(3, 3 + summaries)) {
+      const { goal } = JSON.parse(item.aggregated_output)
+      assert.equal(goal.objective, objective)
+      assert.equal(goal.status, 'active')
+    }
     assert.equal(JSON.parse(shell.at(-1).aggregated_output).goal.status,status)
     if (blocked) assert.equal(shell.filter(i => i.aggregated_output.includes('input missing')).length,3)
     else assert.deepEqual(JSON.parse(readFileSync(join(cwd,'result.json'),'utf8')),[2,3])
@@ -111,7 +135,8 @@ for (const status of ['complete','blocked']) {
     const result = run('get','--thread',thread)
     assert.equal(result.goal.status,status)
     assert.equal(result.run.continues,2)
-    assert.equal(result.goal.tokensUsed,blocked ? 56 : 48)
+    // 压缩请求本身不计入目标用量。
+    assert.equal(result.goal.tokensUsed,blocked ? 56 : 48 + summaries * (30000 - 4 + 2))
     assert.equal(run('hooks','delete').changes.length,8)
   })
 }

@@ -141,7 +141,7 @@ export function handle(name: string, e: Payload, now = Math.floor(Date.now() / 1
     const r = g.run
     if (name === 'SessionStart' && e.source === 'compact') {
       if (turn && r.turn && turn !== r.turn) return {}
-      if (!r.reason && g.status === 'active') return context(db, g, 'SessionStart')
+      if (!r.reason && g.status === 'active') return context(db, g, 'compact')
       // 暂停期间发生压缩时不唤醒目标，等恢复时再补回完整规则。
       g.rulesInContext = false
       save(db, g)

@@ -5,16 +5,21 @@ import { budgetUnknown, createGoal, exhausted, park, startRun, summary, tick, ty
 import { record, save, type DB } from './store.js'
 
 const renewal = 'Renew the latest codex-goal rules for this submission and its continuations. '
-const reminders = {
-  chat: renewal + "Address the user's message, then continue the active goal.",
-  refresh: renewal + 'Run codex-goal get before continuing. Recheck prior evidence against the current objective.'
-}
+const followUp = "Address the user's message first. If the objective or completion criteria are unclear, run codex-goal get. Continue the active goal."
+const refresh = "Run codex-goal get before continuing. Recheck progress and remaining work against the current objective and the user's latest constraints."
 
 /** 只在历史中仍有完整规则时续用，短提示不包含目标正文、预算或其他动态字段。 */
-export function context(db: DB, g: Goal, event: 'UserPromptSubmit' | 'SessionStart', reminder?: keyof typeof reminders) {
-  const additionalContext = reminder && g.rulesInContext
-    ? reminders[reminder]
-    : readFileSync(new URL('../prompts/continuation.md', import.meta.url), 'utf8').replace(/^<!--.*-->\s*/, '')
+export function context(db: DB, g: Goal, trigger: 'new' | 'replace' | 'compact' | 'chat' | 'refresh') {
+  const event = trigger === 'compact' ? 'SessionStart' : 'UserPromptSubmit'
+  let additionalContext: string
+  if (g.rulesInContext && (trigger === 'chat' || trigger === 'refresh')) {
+    additionalContext = renewal + (trigger === 'chat' ? followUp : refresh)
+  } else {
+    const rules = readFileSync(new URL('../prompts/continuation.md', import.meta.url), 'utf8').replace(/^<!--.*-->\s*/, '')
+    // 新建时直接使用用户输入。恢复或替换时，历史记录可能只保留了旧目标。
+    const prefix = trigger === 'compact' ? 'Context was compacted. ' : ''
+    additionalContext = trigger === 'new' ? rules : prefix + refresh + '\n\n' + rules
+  }
   g.rulesInContext = true
   save(db, g)
   record(db, g.threadId, 'context', 'active')
@@ -65,7 +70,7 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
     }
     const task = input.kind === 'new' ? input.task : candidate
     if (!task) return respond('No pending replacement.')
-    return context(db, createGoal(task, thread, cwd, turn, now), 'UserPromptSubmit')
+    return context(db, createGoal(task, thread, cwd, turn, now), input.kind)
   }
   if (!g) return local(thread + ' | No goal. ' + usage)
   const unknownUsage = () => {
@@ -90,9 +95,10 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
       g.objective = input.objective
       g.revision++
       g.run.turn = ''
+      // 完成状态仅对旧正文有效，先撤销再检查新正文是否仍有可用预算。
+      if (g.status === 'complete') g.status = 'active'
       if (budgetUnknown(g)) return unknownUsage()
       if (exhausted(g)) park(g, 'budgetLimited')
-      if (g.status === 'complete' && !exhausted(g)) g.status = 'active'
       if (g.status !== 'active' || ['maxMinutes', 'maxContinues', 'usageUnknown'].includes(g.run.reason))
         return respond(summary(g))
       break
@@ -124,5 +130,5 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
     g.run.elapsed = prev.elapsed
     g.run.continues = prev.continues
   }
-  return context(db, g, 'UserPromptSubmit', input.kind === 'chat' ? 'chat' : 'refresh')
+  return context(db, g, input.kind === 'chat' ? 'chat' : 'refresh')
 }

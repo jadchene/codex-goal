@@ -75,7 +75,7 @@ const start = (t, prompt = 'goal 任务') => {
   return s
 }
 
-test('创建和压缩时提供完整规则，追问、编辑和恢复只发固定英文短提示', t => {
+test('创建时提供完整规则，追问、编辑和恢复只发固定英文短提示', t => {
   isolate(t)
   const s = session()
   assert.deepEqual(s.prompt('ordinary'), {})
@@ -84,9 +84,10 @@ test('创建和压缩时提供完整规则，追问、编辑和恢复只发固�
   assert.match(rules, /Completion audit/)
   assert.match(rules, /Blocked audit/)
   assert.doesNotMatch(rules, /[^\x00-\x7f]|get_goal|update_goal/)
-  assert.equal(s.event('SessionStart', { source:'compact' }).hookSpecificOutput.additionalContext, rules)
   const followUp = s.prompt('为什么').hookSpecificOutput.additionalContext
   assert.match(followUp, /Renew the latest codex-goal rules/)
+  assert.match(followUp, /Address the user's message first/)
+  assert.match(followUp, /If the objective or completion criteria are unclear, run codex-goal get/)
   assert.equal(s.prompt('再核对一次').hookSpecificOutput.additionalContext, followUp)
   s.request()
   assert.deepEqual(s.event('Stop'), more)
@@ -107,7 +108,28 @@ test('创建和压缩时提供完整规则，追问、编辑和恢复只发固�
   }
   assert.equal(s.read().goal.objective,'新目标')
   s.prompt('goal 另一个目标')
-  assert.equal(s.prompt('goal replace').hookSpecificOutput.additionalContext, rules)
+  const replacement = s.prompt('goal replace').hookSpecificOutput.additionalContext
+  assert.match(replacement, /^Run codex-goal get/)
+  assert.ok(replacement.endsWith(rules))
+})
+
+test('连续压缩后每次先提示重读当前目标，再提供完整规则', t => {
+  isolate(t)
+  const s = session()
+  const rules = s.prompt('goal 初始目标').hookSpecificOutput.additionalContext
+  s.prompt('goal edit\n修改后的目标')
+  const followUp = s.prompt('补充要求').hookSpecificOutput.additionalContext
+  for (const turn_id of [s.turn(), undefined, undefined]) {
+    const { hookEventName, additionalContext } = s.event('SessionStart', { source:'compact', turn_id }).hookSpecificOutput
+    assert.equal(hookEventName, 'SessionStart')
+    assert.match(additionalContext, /^Context was compacted\. Run codex-goal get before/)
+    assert.match(additionalContext, /remaining work.*latest constraints/)
+    assert.ok(additionalContext.endsWith(rules))
+    assert.equal(additionalContext.split('Completion audit:').length, 2)
+    assert.doesNotMatch(additionalContext, /[^\x00-\x7f]/)
+    assert.equal(s.read().goal.objective, '修改后的目标')
+  }
+  assert.equal(s.prompt('继续').hookSpecificOutput.additionalContext, followUp)
 })
 
 test('暂停期间压缩、重新打开会话、旧版数据缺少规则标记时回退完整模板', t => {
@@ -116,12 +138,14 @@ test('暂停期间压缩、重新打开会话、旧版数据缺少规则标记�
   const rules = s.prompt('goal A').hookSpecificOutput.additionalContext
   s.prompt('goal pause')
   assert.deepEqual(s.event('SessionStart',{source:'compact'}),{})
-  assert.equal(s.prompt('goal resume').hookSpecificOutput.additionalContext, rules)
+  const restored = s.prompt('goal resume').hookSpecificOutput.additionalContext
+  assert.match(restored, /^Run codex-goal get before/)
+  assert.ok(restored.endsWith(rules))
   s.event('SessionEnd')
   s.event('SessionStart',{source:'resume'})
-  assert.equal(s.prompt('继续').hookSpecificOutput.additionalContext, rules)
+  assert.equal(s.prompt('继续').hookSpecificOutput.additionalContext, restored)
   transaction(db => db.prepare("UPDATE goals SET state=json_remove(state,'$.rulesInContext') WHERE thread=?").run(s.id))
-  assert.equal(s.prompt('旧会话').hookSpecificOutput.additionalContext, rules)
+  assert.equal(s.prompt('旧会话').hookSpecificOutput.additionalContext, restored)
   assert.ok(s.prompt('再检查').hookSpecificOutput.additionalContext.length < 220)
 })
 
@@ -228,6 +252,30 @@ test('预算耗尽优先于暂停和编辑，增额不重置累计量', t => {
   assert.equal(s.read().goal.status, 'complete')
   s.prompt('goal fresh')
   assert.equal(s.read().goal.tokensUsed, 0)
+})
+
+test('编辑已完成的目标后按剩余预算决定能否续跑，增额保留原用量', t => {
+  isolate(t)
+  for (const [budget, extra] of [[7, 2], [8, 1], [9, 0]]) {
+    const s = session()
+    s.prompt('goal --tokens ' + budget + ' A')
+    s.request()
+    write(s.id, s.tool(command).id, 'complete')
+    s.prompt('goal edit\nA')
+    assert.equal(s.read().goal.status, 'complete')
+    const edit = s.prompt('goal edit\nB')
+    if (extra) {
+      assert.equal(edit.decision, 'block')
+      assert.equal(s.read().goal.status, 'budgetLimited')
+      assert.deepEqual(s.event('Stop'), {})
+      s.prompt('goal resume --add-tokens ' + extra)
+    }
+    const { goal, remainingTokens } = s.read()
+    assert.equal(goal.status, 'active')
+    assert.equal(goal.objective, 'B')
+    assert.equal(goal.tokensUsed, 8)
+    assert.equal(remainingTokens, 1)
+  }
 })
 
 test('首个请求触达预算后仍累计同轮用量，直至 Stop，重复和迟到事件不计', t => {
