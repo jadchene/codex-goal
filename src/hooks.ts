@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { operation, parseInput, threadId } from './input.js'
 import { context, submit } from './prompt.js'
-import { exhausted, park, tick, type Goal } from './state.js'
+import { blockedAuditError, budgetUnknown, exhausted, park, tick, type Goal } from './state.js'
 import { apply, closeCall, enabled, loadGoal, paths, record, register, save, transaction, type DB } from './store.js'
 
 export const events = ['UserPromptSubmit','SessionStart','PreToolUse','PostToolUse','PostModelRequest','Stop','Interrupt','SessionEnd']
@@ -61,7 +61,8 @@ function account(db: DB, g: Goal, e: Payload) {
 function stop(db: DB, g: Goal) {
   const r = g.run
   if (r.reason || g.status !== 'active') return {}
-  if (r.error || !r.request) park(g, r.error || 'missingRequest')
+  if (budgetUnknown(g)) park(g, 'usageUnknown')
+  else if (r.error || !r.request) park(g, r.error || 'missingRequest')
   else if (r.lastStop === r.request) return {}
   else {
     r.lastStop = r.request
@@ -83,6 +84,14 @@ function tool(db: DB, g: Goal, e: Payload) {
   if (e.tool_name !== 'Bash' || typeof cmd !== 'string') return
   g.run.activity = true
   const action = operation(cmd.trim())
+  // 在工具执行前返回审查要求，避免把正常的状态校验拒绝误记为命令失败。
+  const auditError = blockedAuditError(g, action)
+  if (auditError && !g.run.reason) {
+    if (e.hook_event_name === 'PreToolUse') return { hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: auditError
+    } }
+    return
+  }
   if (e.hook_event_name === 'PreToolUse') {
     if (action && e.tool_use_id) register(db, g, e.tool_use_id, action)
     return
@@ -130,11 +139,18 @@ export function handle(name: string, e: Payload, now = Math.floor(Date.now() / 1
     }
     if (!g) return {}
     const r = g.run
-    if (name === 'SessionStart' && e.source === 'compact')
-      return !r.reason && g.status === 'active' && (!turn || turn === r.turn) ? context(db, thread, 'SessionStart') : {}
+    if (name === 'SessionStart' && e.source === 'compact') {
+      if (turn && r.turn && turn !== r.turn) return {}
+      if (!r.reason && g.status === 'active') return context(db, g, 'SessionStart')
+      // 暂停期间发生压缩时不唤醒目标，等恢复时再补回完整规则。
+      g.rulesInContext = false
+      save(db, g)
+      return {}
+    }
     if (name === 'SessionStart' || name === 'SessionEnd') {
       if (name === 'SessionEnd' && turn && turn !== r.turn) return {}
       if (name === 'SessionEnd') tick(g, now)
+      g.rulesInContext = false
       delete g.pending
       if (!r.reason) park(g, 'sessionClosed')
       r.turn = ''
@@ -154,7 +170,7 @@ export function handle(name: string, e: Payload, now = Math.floor(Date.now() / 1
     let response = {}
     // 预算耗尽只禁止续跑。同一轮的工具链仍可能产生请求，直到 Stop 关闭轮次。
     if (name === 'PostModelRequest') account(db, g, e)
-    if (name === 'PreToolUse' || name === 'PostToolUse') tool(db, g, e)
+    if (name === 'PreToolUse' || name === 'PostToolUse') response = tool(db, g, e) ?? {}
     if (name === 'Stop') {
       // 空回复需要同时具备明确的零输出、空消息和无工具活动。
       if (r.request && r.lastStop !== r.request)

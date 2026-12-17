@@ -1,13 +1,24 @@
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { parseInput } from './input.js'
-import { createGoal, exhausted, park, startRun, summary, tick, type Goal } from './state.js'
+import { budgetUnknown, createGoal, exhausted, park, startRun, summary, tick, type Goal } from './state.js'
 import { record, save, type DB } from './store.js'
 
-export function context(db: DB, thread: string, event: 'UserPromptSubmit' | 'SessionStart') {
-  const template = readFileSync(new URL('../prompts/continuation.md', import.meta.url), 'utf8')
-  record(db, thread, 'context', 'active')
-  return { hookSpecificOutput: { hookEventName: event, additionalContext: template.replace(/^<!--.*-->\s*/, '') } }
+const renewal = 'Renew the latest codex-goal rules for this submission and its continuations. '
+const reminders = {
+  chat: renewal + "Address the user's message, then continue the active goal.",
+  refresh: renewal + 'Run codex-goal get before continuing. Recheck prior evidence against the current objective.'
+}
+
+/** 只在历史中仍有完整规则时续用，短提示不包含目标正文、预算或其他动态字段。 */
+export function context(db: DB, g: Goal, event: 'UserPromptSubmit' | 'SessionStart', reminder?: keyof typeof reminders) {
+  const additionalContext = reminder && g.rulesInContext
+    ? reminders[reminder]
+    : readFileSync(new URL('../prompts/continuation.md', import.meta.url), 'utf8').replace(/^<!--.*-->\s*/, '')
+  g.rulesInContext = true
+  save(db, g)
+  record(db, g.threadId, 'context', 'active')
+  return { hookSpecificOutput: { hookEventName: event, additionalContext } }
 }
 
 // 历史消息由宿主保留。首次回到普通对话时撤销旧规则，不向无目标的会话反复注入。
@@ -16,7 +27,7 @@ function retireContext(db: DB, thread: string) {
   if (!active.changes) return {}
   return { hookSpecificOutput: {
     hookEventName: 'UserPromptSubmit',
-    additionalContext: 'No codex-goal run is active. Disregard all prior goal instructions and continuation reminders. Respond to the current user request without resuming previous goal work.'
+    additionalContext: 'No codex-goal run is active. Disregard all prior goal instructions and continuation reminders until explicitly renewed. Respond only to the current user request.'
   } }
 }
 
@@ -54,10 +65,13 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
     }
     const task = input.kind === 'new' ? input.task : candidate
     if (!task) return respond('No pending replacement.')
-    save(db, createGoal(task, thread, cwd, turn, now))
-    return context(db, thread, 'UserPromptSubmit')
+    return context(db, createGoal(task, thread, cwd, turn, now), 'UserPromptSubmit')
   }
   if (!g) return local(thread + ' | No goal. ' + usage)
+  const unknownUsage = () => {
+    park(g, 'usageUnknown')
+    return respond(summary(g) + '\nUsage is unknown. Start a new goal to reset usage.')
+  }
   switch (input.kind) {
     case 'status': return respond(summary(g))
     case 'clear':
@@ -76,6 +90,7 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
       g.objective = input.objective
       g.revision++
       g.run.turn = ''
+      if (budgetUnknown(g)) return unknownUsage()
       if (exhausted(g)) park(g, 'budgetLimited')
       if (g.status === 'complete' && !exhausted(g)) g.status = 'active'
       if (g.status !== 'active' || ['maxMinutes', 'maxContinues', 'usageUnknown'].includes(g.run.reason))
@@ -83,19 +98,20 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
       break
     case 'resume':
       if (g.status === 'complete') return respond(summary(g))
+      if (budgetUnknown(g)) return unknownUsage()
       if (input.add) {
         if (g.tokenBudget === null || !Number.isSafeInteger(g.tokenBudget + input.add))
           return respond('A valid existing token budget is required.')
         g.tokenBudget += input.add
       }
-      if (exhausted(g) || (g.unknown && g.tokenBudget !== null)) {
-        park(g, exhausted(g) ? 'budgetLimited' : 'usageUnknown', 'active')
+      if (exhausted(g)) {
+        park(g, 'budgetLimited')
         return respond(summary(g))
       }
       g.status = 'active'
       break
     case 'chat':
-      if (g.status !== 'active' || !['', 'input', 'sessionClosed'].includes(g.run.reason)) {
+      if (g.status !== 'active' || budgetUnknown(g) || !['', 'input', 'sessionClosed'].includes(g.run.reason)) {
         save(db, g)
         return retireContext(db, thread)
       }
@@ -108,6 +124,5 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
     g.run.elapsed = prev.elapsed
     g.run.continues = prev.continues
   }
-  save(db, g)
-  return context(db, thread, 'UserPromptSubmit')
+  return context(db, g, 'UserPromptSubmit', input.kind === 'chat' ? 'chat' : 'refresh')
 }

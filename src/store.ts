@@ -4,7 +4,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Goal } from './state.js'
-import { canWrite, park, result, tick } from './state.js'
+import { blockedAuditError, canWrite, park, result, tick } from './state.js'
 
 export function paths() {
   const home = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'))
@@ -67,6 +67,7 @@ export function enable(db: DB, value: boolean) {
   for (const row of db.prepare('SELECT state FROM goals').all()) {
     const g: Goal = JSON.parse(String(row.state))
     delete g.pending
+    g.rulesInContext = false
     if (!g.run.reason && g.status === 'active') {
       tick(g, Math.floor(Date.now() / 1000))
       park(g, 'hooksDeleted')
@@ -126,7 +127,8 @@ export function apply(db: DB, g: Goal | undefined, id: string, action: string, m
     return receipt
   }
   if (call.closed || !canWrite(g, action)) throw Error('This tool call is no longer active.')
-  if (action === 'blocked' && g.run.checkpoints < 2) throw Error('Blocked audit requires three consecutive checkpoints.')
+  const auditError = blockedAuditError(g, action)
+  if (auditError) throw Error(auditError)
   if (mode === 'request') return { pending: action, nonce: call.nonce,
     message: 'Pending PostToolUse confirmation. Run codex-goal get to verify the result before reporting success.' }
   tick(g, Math.floor(Date.now() / 1000))

@@ -40,7 +40,20 @@ test('预览无写入，第三方定义顺序和扩展字段保留，重复创�
   assert.deepEqual(load(),{ hooks:{Stop:[other,later],OtherEvent:[other]},data:42 })
   assert.deepEqual(manage('delete',false).changes,[])
   manage('create',false)
-  assert.ok(s.prompt('goal resume').hookSpecificOutput)
+  assert.match(s.prompt('goal resume').hookSpecificOutput.additionalContext, /Completion audit/)
+})
+
+test('删除时备份失败不会撤销仍在使用的钩子和写入资格', t => {
+  isolate(t)
+  manage('create',false)
+  const s = session()
+  s.prompt('goal work')
+  s.tool('codex-goal update --status complete','pending')
+  writeFileSync(join(paths().dir,'backups'),'occupied')
+  assert.throws(() => manage('delete',false), { code:'EEXIST' })
+  assert.equal(manage('status',false).installedBefore.length,8)
+  assert.equal(s.read().run.reason,null)
+  assert.equal(write(s.id,'pending','complete').goal.status,'complete')
 })
 
 test('手改定义受保护，删除仅撤回未改的部分', t => {

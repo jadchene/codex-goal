@@ -41,8 +41,8 @@ export function session(id = randomUUID()) {
   }, now)
   const tool = (cmd, tool_use_id = randomUUID()) => {
     const payload = { tool_name: 'Bash', tool_input: { command: cmd }, tool_use_id }
-    event('PreToolUse', payload)
-    return { id: tool_use_id, post: tool_response => event('PostToolUse', { ...payload, tool_response }) }
+    const pre = event('PreToolUse', payload)
+    return { id: tool_use_id, pre, post: tool_response => event('PostToolUse', { ...payload, tool_response }) }
   }
   return { id, event, prompt, request, tool, read: () => get(id), turn: () => turn }
 }

@@ -75,7 +75,7 @@ const start = (t, prompt = 'goal 任务') => {
   return s
 }
 
-test('英文规则只在活动任务和压缩时注入，保留用户正文', t => {
+test('创建和压缩时提供完整规则，追问、编辑和恢复只发固定英文短提示', t => {
   isolate(t)
   const s = session()
   assert.deepEqual(s.prompt('ordinary'), {})
@@ -85,13 +85,44 @@ test('英文规则只在活动任务和压缩时注入，保留用户正文', t 
   assert.match(rules, /Blocked audit/)
   assert.doesNotMatch(rules, /[^\x00-\x7f]|get_goal|update_goal/)
   assert.equal(s.event('SessionStart', { source:'compact' }).hookSpecificOutput.additionalContext, rules)
-  assert.equal(s.prompt('为什么').hookSpecificOutput.additionalContext, rules)
+  const followUp = s.prompt('为什么').hookSpecificOutput.additionalContext
+  assert.match(followUp, /Renew the latest codex-goal rules/)
+  assert.equal(s.prompt('再核对一次').hookSpecificOutput.additionalContext, followUp)
+  s.request()
+  assert.deepEqual(s.event('Stop'), more)
+  const steer = s.event('UserPromptSubmit', { prompt:'补充要求' })
+  assert.equal(steer.hookSpecificOutput.additionalContext, followUp)
   assert.equal(s.read().goal.objective, '中文\n目标')
   s.prompt('goal pause')
   assertRetired(s.prompt('为什么'))
   assert.deepEqual(s.prompt('下一条普通消息'), {})
   assert.equal(s.read().goal.status, 'paused')
+  const resume = s.prompt('goal resume').hookSpecificOutput.additionalContext
+  const edit = s.prompt('goal edit\n新目标').hookSpecificOutput.additionalContext
+  assert.equal(resume, edit)
+  assert.match(edit, /Run codex-goal get/)
+  for (const text of [followUp,edit]) {
+    assert.doesNotMatch(text, /[^\x00-\x7f]|Completion audit|Blocked audit/)
+    assert.ok(text.length < 220)
+  }
+  assert.equal(s.read().goal.objective,'新目标')
+  s.prompt('goal 另一个目标')
+  assert.equal(s.prompt('goal replace').hookSpecificOutput.additionalContext, rules)
+})
+
+test('暂停期间压缩、重新打开会话、旧版数据缺少规则标记时回退完整模板', t => {
+  isolate(t)
+  const s = session()
+  const rules = s.prompt('goal A').hookSpecificOutput.additionalContext
+  s.prompt('goal pause')
+  assert.deepEqual(s.event('SessionStart',{source:'compact'}),{})
   assert.equal(s.prompt('goal resume').hookSpecificOutput.additionalContext, rules)
+  s.event('SessionEnd')
+  s.event('SessionStart',{source:'resume'})
+  assert.equal(s.prompt('继续').hookSpecificOutput.additionalContext, rules)
+  transaction(db => db.prepare("UPDATE goals SET state=json_remove(state,'$.rulesInContext') WHERE thread=?").run(s.id))
+  assert.equal(s.prompt('旧会话').hookSpecificOutput.additionalContext, rules)
+  assert.ok(s.prompt('再检查').hookSpecificOutput.additionalContext.length < 220)
 })
 
 test('清除、完成、中断后仅向本线程下一条普通消息撤销旧规则', t => {
@@ -249,6 +280,23 @@ test('缺失用量不误判额度，缺少请求标识停止', t => {
   assert.equal(b.read().remainingTokens, null)
 })
 
+test('计量不完整的预算目标不能靠编辑、恢复或增额重新开始', t => {
+  const s = start(t, 'goal --tokens 10 task')
+  s.request('')
+  for (const cmd of ['goal edit\nchanged','goal resume','goal resume --add-tokens 5']) {
+    assert.match(s.prompt(cmd).reason, /Usage is unknown/)
+    assert.equal(s.read().goal.tokenBudget,10)
+    assert.equal(s.read().run.reason,'usageUnknown')
+    s.request()
+    assert.deepEqual(s.event('Stop'),{})
+  }
+  assert.equal(s.read().goal.objective,'changed')
+  s.prompt('goal --tokens 30 fresh')
+  s.prompt('goal replace')
+  assert.equal(s.read().usageKnown,true)
+  assert.equal(s.read().goal.tokenBudget,30)
+})
+
 test('重试、账户限制、最终故障分流', t => {
   const s = start(t)
   s.request('a',{ status:'failed',token_usage:null,error:{ retryable:true } })
@@ -281,6 +329,23 @@ test('区分 Codex 的账户额度文本与普通限流、网络错误', t => {
     s.request('first', { attempt_number:2 })
     assert.deepEqual(s.event('Stop'), more)
   }
+})
+
+test('过早申请阻塞时返回审查要求，保留后续检查机会', t => {
+  const s = start(t)
+  const cmd = 'codex-goal update --status blocked'
+  for (let i=0;i<2;i++) {
+    const attempt = s.tool(cmd)
+    assert.equal(attempt.pre.hookSpecificOutput.permissionDecision,'deny')
+    assert.match(attempt.pre.hookSpecificOutput.permissionDecisionReason,/three consecutive checkpoints/)
+    assert.throws(() => write(s.id,attempt.id,'blocked'))
+    attempt.post('denied')
+    s.request()
+    assert.deepEqual(s.event('Stop'),more)
+  }
+  const third = s.tool(cmd)
+  assert.deepEqual(third.pre,{})
+  assert.equal(write(s.id,third.id,'blocked').goal.status,'blocked')
 })
 
 test('首次与两次续跑后允许阻塞，恢复重新计数', t => {

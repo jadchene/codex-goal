@@ -7,6 +7,8 @@ export type Goal = Task & {
   tokensUsed: number, totalTokens: number, unknown: boolean
   createdAt: number, updatedAt: number, elapsed: number
   pending?: Task
+  // 旧记录和重开后的会话不能假定模型仍能看到完整规则。
+  rulesInContext?: boolean
   run: ReturnType<typeof startRun>
 }
 
@@ -40,6 +42,10 @@ export function exhausted(g: Goal) {
   return g.tokenBudget !== null && g.tokensUsed >= g.tokenBudget
 }
 
+export function budgetUnknown(g: Goal) {
+  return g.tokenBudget !== null && g.unknown
+}
+
 export function park(g: Goal, reason: string, status: Status = g.status) {
   g.status = status !== 'complete' && exhausted(g) ? 'budgetLimited' : status
   g.run.reason = g.status === 'budgetLimited' ? 'budgetLimited' : reason
@@ -47,8 +53,14 @@ export function park(g: Goal, reason: string, status: Status = g.status) {
 }
 
 export function canWrite(g: Goal, action: string) {
-  return (!g.run.reason && g.status === 'active') ||
+  return (!g.run.reason && g.status === 'active' && !budgetUnknown(g)) ||
     (action === 'complete' && g.status === 'budgetLimited' && g.run.reason === 'budgetLimited')
+}
+
+/** 首次执行算一个检查点，至少再经历两次续跑才允许报告阻塞。 */
+export function blockedAuditError(g: Goal, action?: string) {
+  if (action === 'blocked' && g.run.checkpoints < 2)
+    return 'Blocked audit requires three consecutive checkpoints. Leave the goal active and recheck the blocker.'
 }
 
 export function result(g?: Goal, completed = false) {
@@ -67,7 +79,7 @@ export function result(g?: Goal, completed = false) {
 }
 
 export function summary(g: Goal) {
-  const available = g.status === 'complete' ? 'goal <task>' : g.status === 'budgetLimited'
+  const available = g.status === 'complete' || budgetUnknown(g) ? 'goal <task>' : g.status === 'budgetLimited'
     ? 'goal resume --add-tokens <N>' : g.status === 'active' && !g.run.reason ? 'goal pause' : 'goal resume'
   return [
     g.threadId + ' | ' + g.status + ' | ' + (g.run.reason || 'running'),

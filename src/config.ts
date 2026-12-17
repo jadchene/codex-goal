@@ -112,11 +112,11 @@ export function manage(action: string, dryRun: boolean) {
     trust: 'Review definitions in Codex /hooks. Trust is not managed by codex-goal.' }
   if (dryRun || action === 'status') return report
   if (!changes.length && !oldManifest && action === 'delete' && !existsSync(p.db)) return report
-  // 串行执行本工具的变更。删除前先提交禁用标记，阻止旧宿主继续派发。
-  if (action === 'delete') transaction(db => enable(db, false))
+  // 持有写锁时撤销续跑资格。配置写入失败时一并回滚，保留原有运行状态。
   transaction(db => {
     check(read(p.config) === toml && read(p.manifest) === oldManifest && read(p.hooks) === original,
       'Configuration changed. Run hooks status again.')
+    if (action === 'delete') enable(db, false)
     if (changes.length) {
       if (original !== undefined) backup(p.dir, original)
       replace(p.hooks, original, json(config))

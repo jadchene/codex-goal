@@ -57,8 +57,11 @@ for (const status of ['complete','blocked']) {
       ? "console.log(require('node:fs').existsSync('missing.csv') ? 'ready' : 'input missing')"
       : "const fs=require('node:fs'); fs.writeFileSync('result.json',JSON.stringify([1,2,3].filter(x=>x>1)))")
     writeFileSync(join(cwd,'verify.cjs'),"console.log(require('./result.json').length)")
-    const commands = [probe,null,blocked ? probe : 'node verify.cjs',null,blocked ? probe : 'codex-goal get',
-      'codex-goal update --status ' + status, 'codex-goal get', null]
+    // 故意在第一次缺少文件时尝试阻塞，验证拒绝后仍能续跑并完成后两次检查。
+    const update = 'codex-goal update --status ' + status
+    const commands = blocked
+      ? [probe, update, null, probe, null, probe, update, 'codex-goal get', null]
+      : [probe, null, 'node verify.cjs', null, 'codex-goal get', update, 'codex-goal get', null]
     const inputs = []
     const server = createServer(async (req,res) => {
       if (!req.url.endsWith('/responses') || inputs.length >= commands.length) {
@@ -91,7 +94,13 @@ for (const status of ['complete','blocked']) {
     assert.equal(items.filter(i => i.type === 'hook_prompt').length,2)
     assert.equal(inputs.length,commands.length)
     assert.match(JSON.stringify(inputs[0]),/never pause on your own initiative/)
-    for (const i of [2,4]) assert.match(JSON.stringify(inputs[i].at(-1)),/Continue the current goal\./)
+    if (blocked) assert.match(inputs[2].at(-1).output, /three consecutive checkpoints/)
+    for (const i of blocked ? [3,5] : [2,4]) {
+      const previous = inputs[i-1]
+      assert.deepEqual(inputs[i].slice(0,previous.length),previous)
+      assert.match(JSON.stringify(inputs[i].at(-1)),/Continue the current goal\./)
+      assert.equal(inputs[i].filter(item => JSON.stringify(item).includes('Completion audit:')).length,1)
+    }
     const shell = items.filter(i => i.type === 'command_execution')
     assert.equal(shell.length,5)
     for (const i of shell) assert.equal(i.exit_code,0,i.aggregated_output)
@@ -102,7 +111,7 @@ for (const status of ['complete','blocked']) {
     const result = run('get','--thread',thread)
     assert.equal(result.goal.status,status)
     assert.equal(result.run.continues,2)
-    assert.equal(result.goal.tokensUsed,48)
+    assert.equal(result.goal.tokensUsed,blocked ? 56 : 48)
     assert.equal(run('hooks','delete').changes.length,8)
   })
 }
