@@ -79,6 +79,32 @@ function stop(db: DB, g: Goal) {
   return { decision: 'block', reason: 'Continue the current goal.' }
 }
 
+// Codex 可能只在 PostToolUse 中截断输出。核对保留的两段正文，避免误认其他线程或旧目标。
+function matchesGoal(output: string, g: Goal) {
+  const truncated = /^Warning: truncated output \(original token count: \d+\)\r?\nTotal output lines: 1\r?\n\r?\n/.exec(output)
+  if (truncated) {
+    const body = output.slice(truncated[0].length).trimEnd()
+    const prefix = '{"goal":{"threadId":"' + g.threadId + '","objective":'
+    const end = body.indexOf('","status":"')
+    if (!body.startsWith(prefix) || end <= prefix.length) return false
+    const clipped = body.slice(prefix.length, end + 1)
+    const original = JSON.stringify(g.objective)
+    // 正文中也可能包含截断标记，只有两边都匹配的缺口才可补全。
+    const matches = Array.from(clipped.matchAll(/…\d+ chars truncated…/g)).some(marker => {
+      const head = clipped.slice(0, marker.index)
+      const tail = clipped.slice(marker.index + marker[0].length)
+      return head && tail && head.length + tail.length < original.length &&
+        original.startsWith(head) && original.endsWith(tail)
+    })
+    if (!matches) return false
+    output = prefix + original + body.slice(end + 1)
+  }
+  try {
+    const goal = JSON.parse(output)?.goal
+    return goal?.threadId === g.threadId && goal.objective === g.objective
+  } catch { return false }
+}
+
 function tool(db: DB, g: Goal, e: Payload) {
   const cmd = e.tool_input?.command
   if (e.tool_name !== 'Bash' || typeof cmd !== 'string') return
@@ -114,11 +140,8 @@ function tool(db: DB, g: Goal, e: Payload) {
   }
   const unused = e.tool_use_id && closeCall(db, g, e.tool_use_id)
   if (!g.run.reason && (unused || action && !e.tool_use_id)) park(g, 'commandFailed')
-  if (!g.run.reason && cmd.trim() === 'codex-goal get' && typeof e.tool_response === 'string') {
-    try {
-      if (JSON.parse(e.tool_response)?.goal?.threadId !== g.threadId) park(g, 'commandFailed')
-    } catch { park(g, 'commandFailed') }
-  }
+  if (!g.run.reason && cmd.trim() === 'codex-goal get' &&
+      (typeof e.tool_response !== 'string' || !matchesGoal(e.tool_response, g))) park(g, 'commandFailed')
 }
 
 export function handle(name: string, e: Payload, now = Math.floor(Date.now() / 1000)) {

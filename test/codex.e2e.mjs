@@ -33,8 +33,13 @@ function reply(res, n, cmd, inputTokens = 10) {
   res.end()
 }
 
-for (const status of ['complete','blocked']) {
-  test('Codex CLI 同轮续跑两次并确认 ' + status, async t => {
+for (const [status, objective] of [
+  ['complete', '导出并检查筛选后的两行数据'],
+  ['complete', '检查导出结果\n' + '测试案例'.repeat(1200)],
+  ['complete', 'Verify export\n' + 'ABCDEFGH '.repeat(2500) + 'END'],
+  ['blocked', '读取缺失的输入']
+]) {
+  test('Codex CLI 同轮续跑两次并确认 ' + status + '，目标长度 ' + objective.length, async t => {
     const dir = mkdtempSync(join(process.env.CODEX_GOAL_TEST_DIR || process.cwd(),'goal-e2e-'))
     const cwd = join(dir,'project')
     const home = join(dir,'home')
@@ -59,7 +64,6 @@ for (const status of ['complete','blocked']) {
     writeFileSync(join(cwd,'verify.cjs'),"console.log(require('./result.json').length)")
     const update = 'codex-goal update --status ' + status
     const get = 'codex-goal get'
-    const objective = blocked ? '读取缺失的输入' : '导出并检查筛选后的两行数据'
     // 完成前连续触发两次自动压缩，摘要不含目标，每次压缩后重新读取。
     const compactAfter = blocked ? [] : [4, 5]
     // 缺文件时第一次阻塞申请应被拒绝，随后仍能完成两次检查。

@@ -2,20 +2,14 @@
 
 # codex-goal
 
-在 Codex CLI 中输入 `goal 任务`，让 Codex 在同一轮内持续执行，无需原生 `/goal`。
-
-```text
-goal 修复订单导出忽略筛选条件的问题，补充回归测试，核对导出行数与列表总数。
-```
+在 Codex 中输入 `goal <任务>`，让 Codex 在同一轮内持续执行，无需原生 `/goal`。
 
 ## 安装
 
-需要 Node.js ≥ 24.14 和支持 Hooks 的 Codex CLI。
-
-在安装包所在目录打开终端。从源码安装时，先在仓库根目录运行 `npm ci` 和 `npm pack`。
+需要 Node.js ≥ 24.14 和支持 Hooks 的 Codex。
 
 ```sh
-npm install -g ./jadchene-codex-goal-0.1.0.tgz
+npm install -g @jadchene/codex-goal
 codex-goal hooks create
 ```
 
@@ -30,7 +24,7 @@ codex-goal hooks create
 | `goal` | 查看目标、状态和用量 |
 | `goal pause` / `goal resume` | 暂停或恢复 |
 | `goal edit` | 查看原文。在同一条消息中换行填写新正文即可修改，保留用量 |
-| `goal 新任务` | 创建目标。若已有未完成目标，下一条发送 `goal replace` 确认替换并重新计量 |
+| `goal <新任务>` | 创建目标。若已有未完成目标，下一条发送 `goal replace` 确认替换并重新计量 |
 | `goal clear` | 清除目标，保留工作区改动 |
 
 默认不限 Token、续跑次数和时长，可分别设置上限。

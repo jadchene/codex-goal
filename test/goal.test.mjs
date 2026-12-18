@@ -167,6 +167,90 @@ test('清除、完成、中断后仅向本线程下一条普通消息撤销旧�
   }
 })
 
+test('目标停用后放行同轮重复消息，不再写入普通对话记录', t => {
+  isolate(t)
+  for (const state of ['complete','paused','maxContinues']) {
+    const s = session()
+    s.prompt('goal --max-continues 1 A')
+    if (state === 'complete') write(s.id, s.tool(command).id, 'complete')
+    if (state === 'paused') s.prompt('goal pause')
+    if (state === 'maxContinues') {
+      s.request()
+      s.event('Stop')
+      s.request()
+      s.event('Stop')
+    }
+    const snapshot = () => transaction(db => ({
+      state: loadGoal(db, s.id),
+      events: db.prepare("SELECT * FROM events WHERE thread=? AND kind<>'context'").all(s.id)
+    }))
+    const before = snapshot()
+    assertRetired(s.prompt('继续'))
+    assert.deepEqual(s.event('UserPromptSubmit', { prompt:'继续' }), {})
+    assert.deepEqual(s.event('UserPromptSubmit', { prompt:'继续', event_id:'repeat' }), {})
+    for (let i = 0; i < 3; i++) assert.deepEqual(s.prompt('普通消息'), {})
+    assert.deepEqual(snapshot(), before)
+  }
+})
+
+test('暂停期间的普通消息仍取消替换提议', t => {
+  const s = start(t, 'goal A')
+  s.prompt('goal pause')
+  s.prompt('goal B')
+  assertRetired(s.prompt('不用了'))
+  assert.equal(s.prompt('goal replace').reason, 'No pending replacement.')
+  assert.equal(s.read().goal.objective, 'A')
+})
+
+test('清除、替换和新建只清理本线程旧记录，保留当前指令去重和一次性撤销', t => {
+  isolate(t)
+  const other = session()
+  other.prompt('goal keep')
+  other.request()
+  const pending = other.tool(command)
+  const history = s => transaction(db => ({
+    events: db.prepare('SELECT kind FROM events WHERE thread=? ORDER BY kind').all(s.id).map(row => row.kind),
+    calls: db.prepare('SELECT COUNT(*) AS n FROM calls WHERE thread=?').get(s.id).n
+  }))
+  const before = history(other)
+  for (const action of ['clear', 'replace', 'new']) {
+    const s = session()
+    s.prompt('goal A')
+    s.request()
+    s.event('Stop')
+    const old = s.tool(command)
+    if (action === 'clear') {
+      s.prompt('goal clear')
+      assert.deepEqual(history(s), { events:['context'], calls:0 })
+      s.prompt('goal clear')
+      assertRetired(s.prompt('普通消息'))
+      assert.deepEqual(history(s), { events:[], calls:0 })
+    } else {
+      if (action === 'new') write(s.id,old.id,'complete')
+      else s.prompt('goal B')
+      const prompt = action === 'new' ? 'goal B' : 'goal replace'
+      s.prompt(prompt)
+      assert.equal(s.event('UserPromptSubmit', { prompt }).reason, 'This input was already handled.')
+      assert.deepEqual(history(s), { events:['context','lastPrompt'], calls:0 })
+      assert.equal(s.read().goal.objective, 'B')
+    }
+    assert.throws(() => write(s.id,old.id,'complete'))
+    assert.deepEqual(history(other), before)
+  }
+  assert.equal(write(other.id,pending.id,'complete').goal.status,'complete')
+})
+
+test('同轮清除事件重放不会清除新目标，下一轮清理过期事件标识', t => {
+  const s = start(t, 'goal A')
+  const clear = () => s.event('UserPromptSubmit', { prompt:'goal clear', event_id:'clear' })
+  clear()
+  s.event('UserPromptSubmit', { prompt:'goal B', event_id:'create' })
+  assert.equal(clear().reason, 'This input was already handled.')
+  assert.equal(s.read().goal.objective, 'B')
+  s.prompt('goal clear')
+  assert.equal(transaction(db => db.prepare("SELECT count(*) n FROM events WHERE thread=? AND kind='promptId'").get(s.id).n), 0)
+})
+
 test('同轮暂停、恢复、再暂停有效，相邻的增额事件重放只记一次', t => {
   const s = start(t, 'goal --tokens 10 task')
   const submit = prompt => s.event('UserPromptSubmit', { prompt })
@@ -477,6 +561,26 @@ test('复合命令、子代理和已关闭调用均不能写入', t => {
   assert.equal(s.read().run.reason,'commandFailed')
 })
 
+test('目标读取仅接受完整结果或可核对的 Codex 截断输出', t => {
+  isolate(t)
+  const objective = '…12 chars truncated…' + '中文"\\\n'.repeat(2400) + 'END'
+  for (const mode of ['full','truncated','foreign','old','broken','empty','unmarked','invalidTail']) {
+    const s = session()
+    s.prompt('goal ' + objective)
+    const data = s.read()
+    if (mode === 'foreign') data.goal.threadId = session().id
+    if (mode === 'old') data.goal.objective += 'changed'
+    const json = JSON.stringify(data)
+    const clipped = json.slice(0,1000) + '…12500 chars truncated…' + json.slice(-1000)
+    const warning = 'Warning: truncated output (original token count: 9000)\nTotal output lines: 1\n\n'
+    const outputs = { full:json, broken:json.slice(0,500), empty:null, unmarked:clipped,
+      invalidTail:warning + clipped.slice(0,-1) }
+    const output = mode in outputs ? outputs[mode] : warning + clipped + '\n'
+    s.tool('codex-goal get').post(output)
+    assert.equal(s.read().run.reason, ['full','truncated'].includes(mode) ? null : 'commandFailed', mode)
+  }
+})
+
 test('只读命令需 PostToolUse 核对凭据后才能落库', t => {
   isolate(t)
   for (const valid of [true,false]) {
@@ -497,10 +601,13 @@ test('CLI 通过标准输入输出接收 Hook，独立进程读取并写入', t 
   const data = { hook_event_name:'UserPromptSubmit', session_id:s.id, turn_id:s.turn(), prompt:'goal 任务' }
   const ret = cli('hook UserPromptSubmit', {}, data)
   assert.equal(ret.status,0)
+  assert.equal(ret.stderr,'')
   assert.match(JSON.parse(ret.stdout).hookSpecificOutput.additionalContext,/codex-goal get/)
   const tool = s.tool(command)
   const env = { CODEX_THREAD_ID:s.id, CODEX_TOOL_CALL_ID:tool.id }
-  assert.equal(JSON.parse(cli('get',env).stdout).goal.objective,'任务')
+  const read = cli('get',env)
+  assert.equal(read.stderr,'')
+  assert.equal(JSON.parse(read.stdout).goal.objective,'任务')
   assert.equal(JSON.parse(cli('update --status complete',env).stdout).goal.status,'complete')
   assert.equal(cli('update --status active',env).status,1)
   assert.equal(JSON.parse(cli('get --thread ' + s.id).stdout).goal.status,'complete')

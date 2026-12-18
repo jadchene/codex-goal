@@ -2,20 +2,14 @@ English | [简体中文](./README_zh.md)
 
 # codex-goal
 
-Set a goal for a Codex CLI session with `goal <task>`. Codex keeps working in the same turn, even when native `/goal` is unavailable.
-
-```text
-goal Fix the missing filters in order exports. Add a regression test and verify that the exported row count matches the filtered list.
-```
+Set a goal for a Codex session with `goal <task>`. Codex keeps working in the same turn, even when native `/goal` is unavailable.
 
 ## Install
 
-Requires Node.js 24.14 or later and Codex CLI with hooks support.
-
-Open a terminal in the package directory. To build from source, first run `npm ci` and `npm pack` in the repository root.
+Requires Node.js 24.14 or later and Codex with hooks support.
 
 ```sh
-npm install -g ./jadchene-codex-goal-0.1.0.tgz
+npm install -g @jadchene/codex-goal
 codex-goal hooks create
 ```
 

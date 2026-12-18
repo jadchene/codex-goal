@@ -1,10 +1,25 @@
-import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Goal } from './state.js'
 import { blockedAuditError, canWrite, park, result, tick } from './state.js'
+
+// Codex 合并命令的标准输出和错误输出。仅在同步加载 SQLite 时过滤 Node 24 的实验警告。
+function loadSQLite() {
+  const emit = process.emitWarning
+  try {
+    process.emitWarning = (warning: string | Error, ...args: unknown[]) => {
+      if (args[0] === 'ExperimentalWarning' && typeof warning === 'string' && warning.startsWith('SQLite is an experimental feature')) return
+      Reflect.apply(emit, process, [warning, ...args])
+    }
+    return process.getBuiltinModule('node:sqlite')
+  } finally {
+    process.emitWarning = emit
+  }
+}
+
+const { DatabaseSync } = loadSQLite()
 
 export function paths() {
   const home = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'))
@@ -13,7 +28,7 @@ export function paths() {
     config: join(home, 'config.toml'), hooks: join(home, 'hooks.json') }
 }
 
-export type DB = DatabaseSync
+export type DB = import('node:sqlite').DatabaseSync
 const schema = [
   'CREATE TABLE IF NOT EXISTS goals (thread TEXT PRIMARY KEY, state TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS events (thread TEXT, kind TEXT, key TEXT, detail TEXT, PRIMARY KEY(thread,kind,key))',
@@ -81,6 +96,17 @@ export function enable(db: DB, value: boolean) {
 export function record(db: DB, thread: string, kind: string, key: string, detail: unknown = null) {
   return db.prepare('INSERT OR IGNORE INTO events VALUES (?,?,?,?)')
     .run(thread, kind, key, JSON.stringify(detail)).changes === 1
+}
+
+/** 清除旧目标的调用和历史事件，保留本轮的指令防重记录，避免重放误操作新目标。 */
+export function clearHistory(db: DB, thread: string, turn: string, action: 'clear' | 'new' | 'replace') {
+  db.prepare('DELETE FROM calls WHERE thread=?').run(thread)
+  db.prepare(
+    "DELETE FROM events WHERE thread=? AND CASE kind " +
+    "WHEN 'context' THEN 0 " +
+    "WHEN 'promptId' THEN json_extract(key, '$[0]') IS NOT ? " +
+    "WHEN 'lastPrompt' THEN key IS NOT ? ELSE 1 END"
+  ).run(thread, turn, action === 'clear' ? null : turn)
 }
 
 function binding(g: Goal) {

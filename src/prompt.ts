@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { parseInput } from './input.js'
 import { budgetUnknown, createGoal, exhausted, park, startRun, summary, tick, type Goal } from './state.js'
-import { record, save, type DB } from './store.js'
+import { clearHistory, record, save, type DB } from './store.js'
 
 const renewal = 'Renew the latest codex-goal rules for this submission and its continuations. '
 const followUp = "Address the user's message first. If the objective or completion criteria are unclear, run codex-goal get. Continue the active goal."
@@ -51,8 +51,17 @@ const usage = 'Use goal [--tokens N] [--max-continues N] [--max-minutes N] <task
 
 export function submit(db: DB, g: Goal | undefined, thread: string, turn: string, cwd: string, prompt: string, now: number, eventId?: string) {
   const input = parseInput(prompt)
-  if (!g && input.kind === 'chat') return retireContext(db, thread)
-  if (!acceptInput(db, thread, turn, prompt, eventId)) return local('This input was already handled.')
+  // 普通对话不参与已停用目标的去重和计时，但仍会取消待确认的替换。
+  if (input.kind === 'chat' && (!g || g.status !== 'active' || budgetUnknown(g) ||
+      !['', 'input', 'sessionClosed'].includes(g.run.reason))) {
+    if (g?.pending) {
+      delete g.pending
+      save(db, g)
+    }
+    return retireContext(db, thread)
+  }
+  if ((g || input.kind === 'new') && !acceptInput(db, thread, turn, prompt, eventId))
+    return local('This input was already handled.')
   const candidate = g?.pending
   if (g) {
     delete g.pending
@@ -70,8 +79,10 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
     }
     const task = input.kind === 'new' ? input.task : candidate
     if (!task) return respond('No pending replacement.')
+    clearHistory(db, thread, turn, input.kind)
     return context(db, createGoal(task, thread, cwd, turn, now), input.kind)
   }
+  if (input.kind === 'clear') clearHistory(db, thread, turn, 'clear')
   if (!g) return local(thread + ' | No goal. ' + usage)
   const unknownUsage = () => {
     park(g, 'usageUnknown')
@@ -83,7 +94,6 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
       // 兼容尚未记录上下文标记的旧目标。
       record(db, thread, 'context', 'active')
       db.prepare('DELETE FROM goals WHERE thread=?').run(thread)
-      db.prepare('DELETE FROM calls WHERE thread=?').run(thread)
       return local('Goal cleared.')
     case 'pause':
       if (g.status === 'active') park(g, 'paused', 'paused')
@@ -115,12 +125,6 @@ export function submit(db: DB, g: Goal | undefined, thread: string, turn: string
         return respond(summary(g))
       }
       g.status = 'active'
-      break
-    case 'chat':
-      if (g.status !== 'active' || budgetUnknown(g) || !['', 'input', 'sessionClosed'].includes(g.run.reason)) {
-        save(db, g)
-        return retireContext(db, thread)
-      }
       break
   }
   // 普通追问不重置用户设置的运行上限，显式恢复才开始新一段。
