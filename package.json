@@ -1,7 +1,7 @@
 {
   "name": "@jadchene/codex-goal",
   "version": "0.1.0",
-  "description": "Thread-scoped goals and same-turn continuation for Codex CLI",
+  "description": "Persistent goals and same-turn continuation for Codex using hooks",
   "license": "MIT",
   "author": "jadchene",
   "repository": {
